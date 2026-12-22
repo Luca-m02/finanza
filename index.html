@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1f5eff">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<title>Finanza personale</title>
+<style>body{font:16px system-ui,sans-serif;background:#f4f5f7;color:#16181d;margin:0 auto;max-width:560px;padding:16px}
+#app,form,section{display:flex;flex-direction:column;gap:10px}section{background:#fff;border-radius:14px;padding:16px}
+h2{font-size:16px;margin:0}p{margin:0}.big{font-size:32px;font-weight:700}.row{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.wrap,nav{display:flex;flex-wrap:wrap;gap:8px}button{border:1px solid #d1d5db;background:#fff;border-radius:20px;padding:8px 14px;cursor:pointer;font:inherit}
+button.on{background:#1f5eff;border-color:#1f5eff;color:#fff}nav{flex-wrap:nowrap}nav button{flex:auto;padding:8px 4px;font-size:14px}input,select{font:inherit;padding:10px;border:1px solid #d1d5db;border-radius:10px}
+.good{color:#12803c}.bad{color:#c0262d}.bar{height:8px;background:#eceef1;border-radius:4px}.bar i{display:block;height:8px;border-radius:4px;background:#1f5eff}
+.bar i.spesa{background:#c0262d}.bar i.entrata{background:#12803c}</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+// Il file da modificare per personalizzare l'app: categorie e voci rapide.
+                                         
+
+const CATEGORIES                                                = [
+  { id: 'spesa_alimentari', type: 'spesa', label: 'Alimentari' },
+  { id: 'spesa_casa', type: 'spesa', label: 'Casa e bollette' },
+  { id: 'spesa_trasporti', type: 'spesa', label: 'Trasporti' },
+  { id: 'spesa_svago', type: 'spesa', label: 'Svago' },
+  { id: 'spesa_salute', type: 'spesa', label: 'Salute' },
+  { id: 'spesa_altro', type: 'spesa', label: 'Altro' },
+  { id: 'entrata_stipendio', type: 'entrata', label: 'Stipendio' },
+  { id: 'entrata_extra', type: 'entrata', label: 'Extra' },
+  { id: 'entrata_altro', type: 'entrata', label: 'Altro' },
+  // Per gli investimenti ogni categoria è uno strumento, con il suo valore.
+  { id: 'inv_etf', type: 'investimento', label: 'ETF' },
+  { id: 'inv_azioni', type: 'investimento', label: 'Azioni' },
+  { id: 'inv_obbligazioni', type: 'investimento', label: 'Obbligazioni' },
+  { id: 'inv_crypto', type: 'investimento', label: 'Crypto' },
+];
+
+const QUICK_ENTRIES                                                        = [
+  { label: 'Caffè', categoryId: 'spesa_svago', euro: 1.2 },
+  { label: 'Spesa', categoryId: 'spesa_alimentari', euro: 50 },
+  { label: 'Carburante', categoryId: 'spesa_trasporti', euro: 40 },
+  { label: 'PAC ETF', categoryId: 'inv_etf', euro: 100 },
+];
+
+/** "12,50", "12.50", "1.234,5" -> centesimi. null se non valido o non positivo. */
+function parseAmount(text        )                {
+  let s = text.trim().replace(/[€\s]/g, '');
+  if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+  else if (/^\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, '');
+  if (!/^\d+(\.\d{1,2})?$/.test(s)) return null;
+  const cents = Math.round(Number(s) * 100);
+  return cents > 0 ? cents : null;
+}
+
+function formatEuro(cents        )         {
+  const abs = Math.abs(Math.round(cents));
+  const int = String(Math.floor(abs / 100)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return `${cents < 0 ? '-' : ''}${int},${String(abs % 100).padStart(2, '0')} €`;
+}
+
+const pad = (n        ) => String(n).padStart(2, '0');
+
+const isoDate = (d      ) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+const italianDate = (iso        ) => iso.split('-').reverse().join('/');
+
+/** "GG/MM/AAAA" -> "AAAA-MM-GG", null se la data non esiste. */
+function parseDate(text        )                {
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(text.trim());
+  if (!m) return null;
+  const [day, month, year] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const d = new Date(year, month - 1, day);
+  return d.getMonth() === month - 1 && d.getDate() === day ? isoDate(d) : null;
+}
+
+function shiftMonth(month        , delta        )         {
+  const [y, m] = month.split('-').map(Number);
+  return isoDate(new Date(y, m - 1 + delta, 1)).slice(0, 7);
+}
+
+// Motore di calcolo: funzioni pure, senza interfaccia né database.
+                                                        
+
+const sum = (list      ) => list.reduce((total, t) => total + t.cents, 0);
+const ofType = (txs      , type        ) => txs.filter((t) => t.type === type);
+
+/** Liquidità: entrate - spese - versamenti netti negli investimenti. */
+function balance(txs      , asOf        )         {
+  const past = txs.filter((t) => t.date <= asOf);
+  return sum(ofType(past, 'entrata')) - sum(ofType(past, 'spesa')) - sum(ofType(past, 'investimento'));
+}
+
+                           
+                     
+                
+                                            
+                                      
+               
+                               
+ 
+
+/**
+ * Valore = ultima valutazione + movimenti successivi.
+ * Senza valutazioni il valore coincide con il versato netto.
+ */
+function positions(txs      , valuations             , asOf        )             {
+  const flows = ofType(txs, 'investimento').filter((t) => t.date <= asOf);
+  const vals = valuations.filter((v) => v.date <= asOf);
+  const ids = [...new Set([...flows, ...vals].map((x) => x.categoryId))];
+
+  return ids.map((categoryId) => {
+    const own = flows.filter((t) => t.categoryId === categoryId);
+    const last = vals
+      .filter((v) => v.categoryId === categoryId)
+      .sort((a, b) => a.date.localeCompare(b.date) || a.createdAt - b.createdAt)
+      .pop();
+    const after = last
+      ? own.filter((t) => t.date > last.date || (t.date === last.date && t.createdAt > last.createdAt))
+      : own;
+    const value = Math.max(0, (last?.cents ?? 0) + sum(after));
+    const invested = sum(own);
+    return {
+      categoryId,
+      value,
+      invested,
+      deposits: sum(own.filter((t) => t.cents > 0)),
+      gain: value - invested,
+      lastValuation: last?.date ?? null,
+    };
+  });
+}
+
+function portfolio(list            ) {
+  const value = list.reduce((s, p) => s + p.value, 0);
+  const gain = list.reduce((s, p) => s + p.gain, 0);
+  const deposits = list.reduce((s, p) => s + p.deposits, 0);
+  // Rendimento semplice sul totale versato: non tiene conto di quando hai versato.
+  return { value, gain, returnPct: deposits > 0 ? (gain / deposits) * 100 : null };
+}
+
+function monthSummary(txs      , month        ) {
+  const list = txs.filter((t) => t.date.startsWith(month));
+  const income = sum(ofType(list, 'entrata'));
+  const expense = sum(ofType(list, 'spesa'));
+  return { month, income, expense, invested: sum(ofType(list, 'investimento')), savings: income - expense };
+}
+
+function byCategory(txs      , month        , type        ) {
+  const totals = new Map                ();
+  for (const t of ofType(txs, type)) {
+    if (t.date.startsWith(month)) totals.set(t.categoryId, (totals.get(t.categoryId) ?? 0) + t.cents);
+  }
+  return [...totals].map(([categoryId, cents]) => ({ categoryId, cents })).sort((a, b) => b.cents - a.cents);
+}
+const KEY = 'finanza.v1';
+const app = document.getElementById('app');
+let state = null, key = null, salt = null, tab = 'Dashboard';
+let month = isoDate(new Date()).slice(0, 7);
+let form = { type: 'spesa', categoryId: 'spesa_alimentari', amount: '', date: italianDate(isoDate(new Date())), withdrawal: false };
+
+function h(tag, props, ...kids) {
+  const el = Object.assign(document.createElement(tag), props || {});
+  el.append(...kids.flat(Infinity).filter((k) => k !== null && k !== false));
+  return el;
+}
+const btn = (text, onclick, cls = '') => h('button', { type: 'button', onclick, className: cls }, text);
+const card = (title, ...kids) => h('section', {}, h('h2', {}, title), ...kids);
+const row = (a, b, cls = '') => h('div', { className: 'row' }, h('span', {}, a), h('b', { className: cls }, b));
+const bar = (v, max, cls) => { const i = h('i', { className: cls }); i.style.width = (max > 0 ? (v / max) * 100 : 0) + '%'; return h('div', { className: 'bar' }, i); };
+const label = (id) => state.categories.find((c) => c.id === id)?.label ?? id;
+const active = (type) => state.categories.filter((c) => c.type === type && !c.archived);
+const TYPES = ['spesa', 'entrata', 'investimento'];
+let draft = { type: 'spesa', name: '', quickName: '', quickCategory: '', quickAmount: '' };
+const today = () => isoDate(new Date());
+
+// --- cifratura: AES-GCM, chiave derivata dalla password con PBKDF2 ---
+const toB64 = (buf) => { let s = ''; for (const b of new Uint8Array(buf)) s += String.fromCharCode(b); return btoa(s); };
+const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function deriveKey(password, s) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: s, iterations: 600000, hash: 'SHA-256' }, base,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function open_(blob, password) {
+  const b = JSON.parse(blob);
+  const s = fromB64(b.salt);
+  const k = await deriveKey(password, s);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(b.iv) }, k, fromB64(b.data));
+  return { state: JSON.parse(new TextDecoder().decode(plain)), key: k, salt: s };
+}
+let queue = Promise.resolve();
+function save() {
+  queue = queue.then(async () => {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(state)));
+    localStorage.setItem(KEY, JSON.stringify({ salt: toB64(salt), iv: toB64(iv), data: toB64(data) }));
+  }).catch(() => alert('ATTENZIONE: salvataggio non riuscito. L\'ultima modifica andrà persa.'));
+  return queue;
+}
+
+// --- accesso ---
+function lockScreen() {
+  let stored;
+  try { stored = localStorage.getItem(KEY); } catch { app.replaceChildren(card('Errore', 'Questo browser non permette di salvare dati per i file locali. Prova con Chrome, Edge o Firefox.')); return; }
+  const pw = h('input', { type: 'password', placeholder: 'Password', autofocus: true });
+  const pw2 = stored ? null : h('input', { type: 'password', placeholder: 'Ripeti la password' });
+  const msg = h('p', { className: 'bad' });
+  const file = h('input', { type: 'file', accept: '' });
+
+  const submit = async (e) => {
+    e.preventDefault();
+    msg.textContent = '';
+    try {
+      if (stored) ({ state, key, salt } = await open_(stored, pw.value));
+      else {
+        if (pw.value.length < 8) return (msg.textContent = 'Usa almeno 8 caratteri.');
+        if (pw.value !== pw2.value) return (msg.textContent = 'Le password non coincidono.');
+        salt = crypto.getRandomValues(new Uint8Array(16));
+        key = await deriveKey(pw.value, salt);
+        state = { txs: [], vals: [], nextId: 1 };
+        await save();
+      }
+      render();
+    } catch { msg.textContent = 'Password errata o dati danneggiati.'; }
+  };
+  const restore = async () => {
+    if (!file.files[0]) return (msg.textContent = 'Scegli il file di backup.');
+    if (!pw.value) return (msg.textContent = 'Scrivi la password del backup.');
+    try {
+      const blob = await file.files[0].text();
+      const opened = await open_(blob, pw.value);
+      if (stored && !confirm('Sostituire i dati di questo browser con il backup?')) return;
+      localStorage.setItem(KEY, blob);
+      ({ state, key, salt } = opened);
+      render();
+    } catch { msg.textContent = 'Backup non leggibile con questa password.'; }
+  };
+
+  app.replaceChildren(
+    h('form', { onsubmit: submit }, card(stored ? 'Sblocca' : 'Crea la tua password',
+      stored ? null : h('p', {}, 'Se la dimentichi, i dati non sono recuperabili.'),
+      pw, pw2, h('button', { type: 'submit', className: 'on' }, stored ? 'Entra' : 'Crea'), msg)),
+    card('Ripristina da backup', file, btn('Ripristina', restore)),
+  );
+}
+
+// --- schermate ---
+function dashboard() {
+  const list = positions(state.txs, state.vals, today());
+  const total = portfolio(list);
+  return [
+    card('Saldo disponibile', h('div', { className: 'big' }, formatEuro(balance(state.txs, today())))),
+    card('Portafoglio investimenti', h('div', { className: 'big' }, formatEuro(total.value)),
+      row('Guadagno complessivo', formatEuro(total.gain) + (total.returnPct === null ? '' : ` (${total.returnPct.toFixed(1)}%)`), total.gain < 0 ? 'bad' : 'good')),
+    list.map((p) => {
+      const input = h('input', { placeholder: 'Valore di oggi (€)', inputMode: 'decimal' });
+      return card(label(p.categoryId),
+        row('Valore', formatEuro(p.value)), row('Versato netto', formatEuro(p.invested)),
+        row('Guadagno', formatEuro(p.gain), p.gain < 0 ? 'bad' : 'good'),
+        row('Ultimo aggiornamento', p.lastValuation ? italianDate(p.lastValuation) : 'mai'),
+        input, btn('Aggiorna valore', async () => {
+          const cents = input.value.trim() === '0' ? 0 : parseAmount(input.value);
+          if (cents === null) return alert('Importo non valido');
+          state.vals.push({ categoryId: p.categoryId, cents, date: today(), createdAt: Date.now() });
+          await save(); render();
+        }));
+    }),
+  ];
+}
+
+function insert() {
+  const set = (patch) => { Object.assign(form, patch); render(); };
+  const typeOf = (id) => state.categories.find((c) => c.id === id).type;
+  if (!active(form.type).some((c) => c.id === form.categoryId)) form.categoryId = active(form.type)[0].id;
+  const daysAgo = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return italianDate(isoDate(d)); };
+  const amount = h('input', { placeholder: 'Importo (€)', inputMode: 'decimal', value: form.amount, oninput: (e) => (form.amount = e.target.value) });
+  const date = h('input', { placeholder: 'GG/MM/AAAA', value: form.date, oninput: (e) => (form.date = e.target.value) });
+  const submit = async (e) => {
+    e.preventDefault();
+    const cents = parseAmount(form.amount), iso = parseDate(form.date);
+    if (cents === null) return alert('Importo non valido');
+    if (iso === null) return alert('Data non valida: usa GG/MM/AAAA');
+    form.amount = ''; // svuotato subito: un secondo Invio non crea doppioni
+    state.txs.push({ id: state.nextId++, type: form.type, categoryId: form.categoryId, date: iso, cents: form.withdrawal ? -cents : cents, createdAt: Date.now() });
+    await save(); render();
+  };
+  const recent = [...state.txs].sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt).slice(0, 30);
+  return [
+    card('Voci rapide', h('div', { className: 'wrap' }, state.quick.map((q) => btn(q.label, () =>
+      set({ type: typeOf(q.categoryId), categoryId: q.categoryId, amount: q.euro.toFixed(2).replace('.', ','), date: daysAgo(0), withdrawal: false }))))),
+    h('form', { onsubmit: submit }, card('Nuovo movimento',
+      h('div', { className: 'wrap' }, ['spesa', 'entrata', 'investimento'].map((t) => btn(t, () =>
+        set({ type: t, categoryId: active(t)[0].id, withdrawal: false }), t === form.type ? 'on' : ''))),
+      amount,
+      h('div', { className: 'wrap' }, active(form.type).map((c) =>
+        btn(c.label, () => set({ categoryId: c.id }), c.id === form.categoryId ? 'on' : ''))),
+      form.type === 'investimento' && h('div', { className: 'wrap' },
+        btn('Versamento', () => set({ withdrawal: false }), form.withdrawal ? '' : 'on'),
+        btn('Prelievo', () => set({ withdrawal: true }), form.withdrawal ? 'on' : '')),
+      date,
+      h('div', { className: 'wrap' }, btn('Oggi', () => set({ date: daysAgo(0) })), btn('Ieri', () => set({ date: daysAgo(1) })),
+        h('button', { type: 'submit', className: 'on' }, 'Salva')))),
+    card('Ultimi movimenti', recent.map((t) => h('div', { className: 'row' },
+      h('span', {}, `${italianDate(t.date)} · ${t.type} · ${label(t.categoryId)}`),
+      h('span', {}, h('b', {}, formatEuro(t.cents) + ' '), btn('✕', async () => {
+        if (!confirm('Eliminare il movimento?')) return;
+        state.txs = state.txs.filter((x) => x.id !== t.id);
+        await save(); render();
+      }))))),
+  ];
+}
+
+function report() {
+  const short = (m) => m.split('-').reverse().join('/');
+  const now = monthSummary(state.txs, month);
+  const trend = [-5, -4, -3, -2, -1, 0].map((d) => shiftMonth(month, d)).map((m) => ({
+    ...monthSummary(state.txs, m), value: portfolio(positions(state.txs, state.vals, `${m}-31`)).value }));
+  const maxFlow = Math.max(...trend.flatMap((t) => [t.income, t.expense]));
+  const maxValue = Math.max(...trend.map((t) => t.value));
+  return [
+    h('div', { className: 'row' }, btn('‹ Prec.', () => { month = shiftMonth(month, -1); render(); }), h('b', {}, short(month)),
+      btn('Succ. ›', () => { month = shiftMonth(month, 1); render(); })),
+    card('Riepilogo', row('Entrate', formatEuro(now.income), 'good'), row('Spese', formatEuro(now.expense), 'bad'),
+      row('Risparmio', formatEuro(now.savings)), row('Investito (netto)', formatEuro(now.invested))),
+    ['spesa', 'entrata'].map((type) => card(type === 'spesa' ? 'Spese per categoria' : 'Entrate per categoria',
+      byCategory(state.txs, month, type).map((c) => [row(label(c.categoryId), formatEuro(c.cents)),
+        bar(c.cents, type === 'spesa' ? now.expense : now.income, type)]))),
+    card('Entrate e spese, ultimi 6 mesi', trend.map((t) => [row(short(t.month), `+${formatEuro(t.income)}  −${formatEuro(t.expense)}`),
+      bar(t.income, maxFlow, 'entrata'), bar(t.expense, maxFlow, 'spesa')])),
+    card('Portafoglio a fine mese', trend.map((t) => [row(short(t.month), formatEuro(t.value)), bar(t.value, maxValue, 'port')])),
+  ];
+}
+
+function settings() {
+  const commit = async () => { await save(); render(); };
+  const field = (key, placeholder, extra) => h('input', { placeholder, value: draft[key], oninput: (e) => (draft[key] = e.target.value), ...extra });
+  const taken = (type, name, id) => active(type).some((c) => c.id !== id && c.label.toLowerCase() === name.toLowerCase());
+
+  const addCategory = async (e) => {
+    e.preventDefault();
+    const name = draft.name.trim();
+    if (!name) return alert('Scrivi un nome');
+    if (taken(draft.type, name)) return alert('Esiste già');
+    const old = state.categories.find((c) => c.type === draft.type && c.archived && c.label.toLowerCase() === name.toLowerCase());
+    if (old) delete old.archived;
+    else state.categories.push({ id: 'c' + Date.now(), type: draft.type, label: name });
+    draft.name = '';
+    await commit();
+  };
+  const rename = async (c) => {
+    const name = prompt('Nuovo nome', c.label)?.trim();
+    if (!name) return;
+    if (taken(c.type, name, c.id)) return alert('Esiste già');
+    c.label = name;
+    await commit();
+  };
+  const remove = async (c) => {
+    if (active(c.type).length === 1) return alert('Deve restare almeno una categoria per tipo.');
+    const used = [...state.txs, ...state.vals].some((x) => x.categoryId === c.id);
+    if (!confirm(used ? `Nascondere "${c.label}"? I movimenti già registrati restano.` : `Eliminare "${c.label}"?`)) return;
+    if (used) c.archived = true;
+    else state.categories = state.categories.filter((x) => x !== c);
+    state.quick = state.quick.filter((q) => q.categoryId !== c.id);
+    await commit();
+  };
+
+  const choices = TYPES.flatMap(active);
+  if (!choices.some((c) => c.id === draft.quickCategory)) draft.quickCategory = choices[0].id;
+  const select = h('select', { onchange: (e) => (draft.quickCategory = e.target.value) },
+    choices.map((c) => h('option', { value: c.id }, `${c.type} · ${c.label}`)));
+  select.value = draft.quickCategory;
+  const addQuick = async (e) => {
+    e.preventDefault();
+    const name = draft.quickName.trim(), cents = parseAmount(draft.quickAmount);
+    if (!name) return alert('Scrivi un nome');
+    if (cents === null) return alert('Importo non valido');
+    state.quick.push({ label: name, categoryId: draft.quickCategory, euro: cents / 100 });
+    draft.quickName = draft.quickAmount = '';
+    await commit();
+  };
+  const line = (text, ...buttons) => h('div', { className: 'row' }, h('span', {}, text), h('span', { className: 'wrap' }, buttons));
+
+  return [
+    TYPES.map((type) => card(`Categorie: ${type}`, active(type).map((c) => line(c.label, btn('Rinomina', () => rename(c)), btn('✕', () => remove(c)))))),
+    h('form', { onsubmit: addCategory }, card('Nuova categoria',
+      h('div', { className: 'wrap' }, TYPES.map((t) => btn(t, () => { draft.type = t; render(); }, t === draft.type ? 'on' : ''))),
+      field('name', 'Nome'), h('button', { type: 'submit', className: 'on' }, 'Aggiungi categoria'))),
+    card('Voci rapide', state.quick.map((q, i) => line(`${q.label} · ${formatEuro(Math.round(q.euro * 100))} · ${label(q.categoryId)}`,
+      btn('✕', async () => { if (confirm(`Eliminare "${q.label}"?`)) { state.quick.splice(i, 1); await commit(); } })))),
+    h('form', { onsubmit: addQuick }, card('Nuova voce rapida',
+      field('quickName', 'Nome (es. Palestra)'), select, field('quickAmount', 'Importo (€)', { inputMode: 'decimal' }),
+      h('button', { type: 'submit', className: 'on' }, 'Aggiungi voce rapida'))),
+  ];
+}
+
+function backup() {
+  queue.then(() => {
+    const a = h('a', { href: URL.createObjectURL(new Blob([localStorage.getItem(KEY)], { type: 'application/json' })), download: `finanza-backup-${today()}.json` });
+    a.click();
+  });
+}
+
+function render() {
+  // I dati creati con la versione 1 non hanno ancora categorie proprie.
+  state.categories ??= structuredClone(CATEGORIES);
+  state.quick ??= structuredClone(QUICK_ENTRIES);
+  const screens = { Dashboard: dashboard, Inserisci: insert, Report: report, Impostazioni: settings };
+  app.replaceChildren(
+    h('nav', {}, Object.keys(screens).map((n) => btn(n, () => { tab = n; render(); }, n === tab ? 'on' : ''))),
+    ...[screens[tab]()].flat(Infinity).filter(Boolean),
+    h('div', { className: 'wrap' }, btn('Scarica backup', backup), btn('Blocca', () => location.reload())),
+    h('small', {}, 'Versione 2'),
+  );
+}
+
+// blocco automatico dopo 5 minuti senza attività, o se i dati cambiano in un'altra scheda
+let last = Date.now();
+for (const e of ['pointerdown', 'keydown']) addEventListener(e, () => (last = Date.now()));
+setInterval(() => { if (state && Date.now() - last > 300000) location.reload(); }, 10000);
+addEventListener('storage', () => location.reload());
+document.addEventListener('visibilitychange', () => { if (state && Date.now() - last > 300000) location.reload(); });
+navigator.serviceWorker?.register('sw.js').catch(() => {});
+navigator.storage?.persist?.(); // chiede al telefono di non cancellare i dati per liberare spazio
+lockScreen();
+
+</script>
+</body>
+</html>
